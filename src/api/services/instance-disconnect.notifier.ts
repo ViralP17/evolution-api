@@ -1,3 +1,4 @@
+import { sendDisconnectEmail } from '@api/services/instance-disconnect.mailer';
 import { WebhookUrlParserUtil } from '@api/utils/webhook-url-parser.util';
 import { configService, HttpServer } from '@config/env.config';
 import { Logger } from '@config/logger.config';
@@ -31,6 +32,8 @@ export const DISCONNECT_WEBHOOK_EVENT = 'connection.update';
 
 export type DisconnectTrigger = 'whatsapp' | 'manual' | 'system';
 
+export type DisconnectReasonType = 'MANUAL_LOGOUT' | 'DUPLICATE_NUMBER' | 'RECONNECT_FAILED';
+
 export type InstanceDisconnectedInput = {
   instanceName: string;
   instanceId: string;
@@ -39,7 +42,7 @@ export type InstanceDisconnectedInput = {
   apikey?: string | null;
   trigger: DisconnectTrigger;
   reasonCode?: number | null;
-  reasonType?: 'MANUAL_LOGOUT' | 'DUPLICATE_NUMBER';
+  reasonType?: DisconnectReasonType;
   // Returns the instance's own webhook URL, which carries its `userid` / `dbname`.
   resolveWebhookUrl: () => Promise<string | null | undefined>;
 };
@@ -107,6 +110,13 @@ function describe(input: InstanceDisconnectedInput): { type: string; message: st
   if (input.reasonType === 'MANUAL_LOGOUT') {
     return { type: 'MANUAL_LOGOUT', message: 'The instance was disconnected through the logout API.' };
   }
+  if (input.reasonType === 'RECONNECT_FAILED') {
+    return {
+      type: 'RECONNECT_FAILED',
+      message:
+        'The connection to WhatsApp was lost and could not be restored automatically. Reconnection is still being retried.',
+    };
+  }
   if (input.reasonType === 'DUPLICATE_NUMBER') {
     return {
       type: 'DUPLICATE_NUMBER',
@@ -155,7 +165,9 @@ function buildPayload(input: InstanceDisconnectedInput, tenant: { userid?: strin
       profileName: input.profileName || null,
       trigger: input.trigger,
       reasonType: reason.type,
-      message: `${reason.message} Scan the QR code again to reconnect.`,
+      // A failed automatic reconnect keeps a valid session, so no QR scan is needed.
+      message:
+        reason.type === 'RECONNECT_FAILED' ? reason.message : `${reason.message} Scan the QR code again to reconnect.`,
     },
     server: server.NAME,
     server_url: server.URL,
@@ -214,6 +226,7 @@ async function deliver(job: Job, url: string, payload: Payload, attempt: number)
   if (!failure) {
     release(job);
     logger.log({ message: 'disconnect webhook delivered', instance: payload.instance, attempt: attempt + 1 });
+    sendDisconnectEmail(payload, { url, attempt: attempt + 1, at: new Date() });
     return;
   }
 

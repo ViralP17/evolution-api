@@ -63,7 +63,11 @@ import { PrismaRepository, Query } from '@api/repository/repository.service';
 import { chatbotController, waMonitor } from '@api/server.module';
 import { CacheService } from '@api/services/cache.service';
 import { ChannelStartupService } from '@api/services/channel.service';
-import { DisconnectTrigger, notifyInstanceDisconnected } from '@api/services/instance-disconnect.notifier';
+import {
+  DisconnectReasonType,
+  DisconnectTrigger,
+  notifyInstanceDisconnected,
+} from '@api/services/instance-disconnect.notifier';
 import { Events, MessageSubtype, TypeMediaMessage, wa } from '@api/types/wa.types';
 import { CacheEngine } from '@cache/cacheengine';
 import {
@@ -283,6 +287,27 @@ export class BaileysStartupService extends ChannelStartupService {
   // The numeric WhatsApp stream-error code that triggers the grace-period reconnect above.
   private static readonly STREAM_ERROR_CODE_RECONNECT = '515';
 
+  // Automatic reconnect after a transient close. Delays grow per consecutive attempt and stay at
+  // the last value. After RECONNECT_GIVE_UP_AFTER failed attempts the instance is reported as
+  // disconnected (DB, connection.update, disconnect webhook) while retries continue in background.
+  private static readonly RECONNECT_DELAYS_MS = [3_000, 10_000, 30_000, 60_000, 120_000, 300_000];
+  private static readonly RECONNECT_GIVE_UP_AFTER = 6;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private reconnectFailureReported = false;
+  private lastCloseStatusCode: number | null = null;
+
+  // Health check: a socket can stay "open" while WhatsApp no longer serves it, which raises no
+  // close event. Periodically make a real round trip; after consecutive failures, close the socket
+  // so the normal reconnect flow runs. WA_HEALTH_CHECK_INTERVAL_SECONDS=0 disables it.
+  private static readonly HEALTH_CHECK_INTERVAL_MS =
+    (Number.parseInt(process.env.WA_HEALTH_CHECK_INTERVAL_SECONDS ?? '300') || 0) * 1000;
+  private static readonly HEALTH_CHECK_TIMEOUT_MS = 20_000;
+  private static readonly HEALTH_CHECK_MAX_FAILURES = 2;
+  private healthCheckTimer: NodeJS.Timeout | null = null;
+  private healthCheckFailures = 0;
+  private healthCheckRunning = false;
+
   public stateConnection: wa.StateConnection = { state: 'close' };
 
   public phoneNumber: string;
@@ -296,7 +321,7 @@ export class BaileysStartupService extends ChannelStartupService {
   public notifyDisconnected(
     trigger: DisconnectTrigger,
     reasonCode?: number | null,
-    reasonType?: 'MANUAL_LOGOUT' | 'DUPLICATE_NUMBER',
+    reasonType?: DisconnectReasonType,
   ) {
     // Called from inside the disconnect/logout flows, so it must never throw into them.
     try {
@@ -323,10 +348,153 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  // Schedules the next reconnect attempt. A failed attempt (thrown error) or a socket that closes
+  // again both come back here, so retries never stop silently.
+  private scheduleReconnect() {
+    if (this.reconnectTimer || this.isDeleting || this.endSession) {
+      return;
+    }
+
+    if (this.reconnectAttempts >= BaileysStartupService.RECONNECT_GIVE_UP_AFTER) {
+      void this.reportReconnectFailure();
+    }
+
+    const delays = BaileysStartupService.RECONNECT_DELAYS_MS;
+    const delay = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
+    this.reconnectAttempts++;
+    const attempt = this.reconnectAttempts;
+
+    this.logger.info(`Reconnecting in ${delay / 1000} seconds (attempt ${attempt})...`);
+
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.isDeleting || this.endSession) {
+        return;
+      }
+
+      try {
+        await this.connectToWhatsapp(this.phoneNumber);
+      } catch (error) {
+        this.logger.error({ message: 'Reconnect attempt failed', attempt, error: error?.message });
+        this.scheduleReconnect();
+      }
+    }, delay);
+  }
+
+  // Reconnecting keeps failing: stop claiming the instance is connected. Runs once per outage;
+  // the existing 'open' handling reports the instance as connected again when a retry succeeds.
+  private async reportReconnectFailure() {
+    if (this.reconnectFailureReported) {
+      return;
+    }
+    this.reconnectFailureReported = true;
+
+    try {
+      this.logger.warn({
+        message: `Reconnect failed ${this.reconnectAttempts} times, reporting instance as disconnected`,
+        instanceName: this.instance.name,
+      });
+
+      this.stateConnection = {
+        state: 'close',
+        statusReason: this.lastCloseStatusCode ?? DisconnectReason.connectionClosed,
+      };
+
+      this.notifyDisconnected('system', this.lastCloseStatusCode, 'RECONNECT_FAILED');
+
+      await this.prismaRepository.instance.update({
+        where: { id: this.instanceId },
+        data: {
+          connectionStatus: 'close',
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: this.lastCloseStatusCode,
+          disconnectionObject: JSON.stringify({ reason: 'reconnect_failed', attempts: this.reconnectAttempts }),
+        },
+      });
+
+      this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+    } catch (error) {
+      this.logger.error({ message: 'reportReconnectFailure failed', error: error?.message });
+    }
+  }
+
+  private startHealthCheck() {
+    this.stopHealthCheck();
+
+    const interval = BaileysStartupService.HEALTH_CHECK_INTERVAL_MS;
+    if (!interval) {
+      return;
+    }
+
+    this.healthCheckTimer = setInterval(() => void this.runHealthCheck(), interval);
+    this.healthCheckTimer.unref?.();
+  }
+
+  private stopHealthCheck() {
+    if (this.healthCheckTimer) {
+      clearInterval(this.healthCheckTimer);
+      this.healthCheckTimer = null;
+    }
+    this.healthCheckFailures = 0;
+  }
+
+  // A real round trip to WhatsApp (number lookup of our own number). Keep-alive pings can keep
+  // succeeding on a socket WhatsApp no longer serves, so they are not enough on their own.
+  private async runHealthCheck() {
+    if (this.healthCheckRunning || this.stateConnection?.state !== 'open' || !this.client || !this.instance.wuid) {
+      return;
+    }
+
+    this.healthCheckRunning = true;
+    const client = this.client;
+    let timer: NodeJS.Timeout | undefined;
+
+    try {
+      await Promise.race([
+        client.onWhatsApp(this.instance.wuid),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('health check timed out')),
+            BaileysStartupService.HEALTH_CHECK_TIMEOUT_MS,
+          );
+        }),
+      ]);
+      this.healthCheckFailures = 0;
+    } catch (error) {
+      this.healthCheckFailures++;
+      this.logger.warn({
+        message: 'WhatsApp health check failed',
+        failures: this.healthCheckFailures,
+        error: error?.message,
+      });
+
+      // Only act on the socket that was checked; it may have been replaced meanwhile.
+      if (
+        this.healthCheckFailures >= BaileysStartupService.HEALTH_CHECK_MAX_FAILURES &&
+        client === this.client &&
+        this.stateConnection?.state === 'open'
+      ) {
+        this.logger.warn('WhatsApp health check failed repeatedly, closing socket to force a reconnect');
+        this.stopHealthCheck();
+        // connectionClosed (428) takes the normal reconnect path in connectionUpdate.
+        client.end(new Boom('Health check failed', { statusCode: DisconnectReason.connectionClosed }));
+      }
+    } finally {
+      clearTimeout(timer);
+      this.healthCheckRunning = false;
+    }
+  }
+
   public async logoutInstance() {
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
+
+    this.stopHealthCheck();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
     this.messageProcessor.onDestroy();
 
@@ -526,6 +694,8 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'close') {
+      this.stopHealthCheck();
+
       // Check if instance is being deleted or session is ending
       if (this.isDeleting || this.endSession) {
         this.logger.info('Instance is being deleted/ended, skipping reconnection attempt');
@@ -561,11 +731,17 @@ export class BaileysStartupService extends ChannelStartupService {
       });
 
       if (shouldReconnect) {
-        // Add 3 second delay before reconnection to prevent rapid reconnection loops
-        this.logger.info('Reconnecting in 3 seconds...');
-        setTimeout(async () => {
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, 3000);
+        this.lastCloseStatusCode = statusCode ?? null;
+
+        // While reconnecting the DB must not keep claiming 'open'. Once the outage has been
+        // reported as a disconnection, leave the 'close' status in place.
+        if (!this.reconnectFailureReported) {
+          await this.prismaRepository.instance
+            .update({ where: { id: this.instanceId }, data: { connectionStatus: 'connecting' } })
+            .catch((error) => this.logger.error({ message: 'Failed to set connecting status', error: error?.message }));
+        }
+
+        this.scheduleReconnect();
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
         this.notifyDisconnected('whatsapp', statusCode);
@@ -657,6 +833,12 @@ export class BaileysStartupService extends ChannelStartupService {
           connectionStatus: 'open',
         },
       });
+
+      // Connected again: reset the reconnect bookkeeping and start watching the socket.
+      this.reconnectAttempts = 0;
+      this.reconnectFailureReported = false;
+      this.lastCloseStatusCode = null;
+      this.startHealthCheck();
 
       if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
         this.chatwootService.eventWhatsapp(
