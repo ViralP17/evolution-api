@@ -63,6 +63,11 @@ import { PrismaRepository, Query } from '@api/repository/repository.service';
 import { chatbotController, waMonitor } from '@api/server.module';
 import { CacheService } from '@api/services/cache.service';
 import { ChannelStartupService } from '@api/services/channel.service';
+import {
+  DisconnectReasonType,
+  DisconnectTrigger,
+  sendDisconnectEmail,
+} from '@api/services/instance-disconnect.mailer';
 import { Events, MessageSubtype, TypeMediaMessage, wa } from '@api/types/wa.types';
 import { CacheEngine } from '@cache/cacheengine';
 import {
@@ -95,6 +100,7 @@ import { useMultiFileAuthStateRedisDb } from '@utils/use-multi-file-auth-state-r
 import axios from 'axios';
 import makeWASocket, {
   AnyMessageContent,
+  BaileysEventMap,
   BinaryNode,
   BufferedEventData,
   BufferJSON,
@@ -257,8 +263,10 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private authStateProvider: AuthStateProvider;
-  private readonly msgRetryCounterCache: CacheStore = new NodeCache();
-  private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
+  // NodeCache TTLs are in seconds. These match Baileys' own defaults (DEFAULT_CACHE_TTLS);
+  // without a TTL, or with one in milliseconds, entries piled up and the heap ran out.
+  private readonly msgRetryCounterCache: CacheStore = new NodeCache({ stdTTL: 60 * 60 }); // 1 hour
+  private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 5 * 60, useClones: false }); // 5 minutes
   private endSession = false;
   private isDeleting = false; // Flag to prevent reconnection during deletion
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
@@ -282,6 +290,31 @@ export class BaileysStartupService extends ChannelStartupService {
   // The numeric WhatsApp stream-error code that triggers the grace-period reconnect above.
   private static readonly STREAM_ERROR_CODE_RECONNECT = '515';
 
+  // Automatic reconnect after a transient close. Delays grow per consecutive attempt and stay at
+  // the last value. After RECONNECT_GIVE_UP_AFTER failed attempts the instance is reported as
+  // disconnected (DB, status.instance, connection.update, email) while retries continue.
+  private static readonly RECONNECT_DELAYS_MS = [3_000, 10_000, 30_000, 60_000, 120_000, 300_000];
+  private static readonly RECONNECT_GIVE_UP_AFTER = 6;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private reconnectFailureReported = false;
+  private lastCloseStatusCode: number | null = null;
+
+  // "Connected but receiving nothing" alert (email only, never acts on the session). WhatsApp can
+  // stop serving a session that still shows as open: sending keeps working but nothing comes in.
+  // If the instance sent at least WA_SILENCE_ALERT_MIN_SENT messages and received nothing at all
+  // (incoming messages, delivery/read receipts, presence) for WA_SILENCE_ALERT_MINUTES, email the team.
+  // WA_SILENCE_ALERT_MINUTES=0 disables it.
+  private static readonly SILENCE_ALERT_MS =
+    (Number.parseInt(process.env.WA_SILENCE_ALERT_MINUTES ?? '60') || 0) * 60_000;
+  private static readonly SILENCE_ALERT_MIN_SENT = Number.parseInt(process.env.WA_SILENCE_ALERT_MIN_SENT ?? '3') || 3;
+  private static readonly SILENCE_CHECK_INTERVAL_MS = 5 * 60_000;
+  private lastInboundAt = 0;
+  private lastSentAt = 0;
+  private sentTimestamps: number[] = [];
+  private silenceTimer: NodeJS.Timeout | null = null;
+  private silenceAlerted = false;
+
   public stateConnection: wa.StateConnection = { state: 'close' };
 
   public phoneNumber: string;
@@ -290,10 +323,218 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.stateConnection;
   }
 
+  // Emails the team about a real disconnection (see instance-disconnect.mailer.ts). Must be called
+  // before logoutInstance(), while the session creds are still in memory.
+  public notifyDisconnected(
+    trigger: DisconnectTrigger,
+    statusCode?: number | null,
+    reasonType?: DisconnectReasonType,
+    details?: [string, string][],
+  ) {
+    // Called from inside the disconnect/logout flows, so it must never throw into them.
+    try {
+      // Only a paired session can be "disconnected". Without this, a QR code that expires (408)
+      // before being scanned would report a number that was never connected.
+      if (!this.instance.authState?.state?.creds?.me?.id) {
+        return;
+      }
+
+      const instanceId = this.instanceId;
+      sendDisconnectEmail({
+        instanceName: this.instance.name,
+        instanceId,
+        ownerJid: this.instance.wuid || this.instance.ownerJid,
+        profileName: this.instance.profileName,
+        connectionState: this.stateConnection?.state,
+        trigger,
+        statusCode,
+        reasonType,
+        details,
+        // The webhook identifies the customer (CRM host, userid, dbname).
+        resolveWebhook: async () => {
+          const webhook = await this.prismaRepository.webhook.findUnique({ where: { instanceId } });
+          return webhook ? { url: webhook.url, enabled: webhook.enabled } : null;
+        },
+      });
+    } catch (error) {
+      this.logger.error({ message: 'notifyDisconnected failed', error: error?.message });
+    }
+  }
+
+  // Schedules the next reconnect attempt. A failed attempt (thrown error) or a socket that closes
+  // again both come back here, so retries never stop silently.
+  private scheduleReconnect() {
+    if (this.reconnectTimer || this.isDeleting || this.endSession) {
+      return;
+    }
+
+    if (this.reconnectAttempts >= BaileysStartupService.RECONNECT_GIVE_UP_AFTER) {
+      void this.reportReconnectFailure();
+    }
+
+    const delays = BaileysStartupService.RECONNECT_DELAYS_MS;
+    const delay = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
+    this.reconnectAttempts++;
+    const attempt = this.reconnectAttempts;
+
+    this.logger.info(`Reconnecting in ${delay / 1000} seconds (attempt ${attempt})...`);
+
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.isDeleting || this.endSession) {
+        return;
+      }
+
+      try {
+        await this.connectToWhatsapp(this.phoneNumber);
+      } catch (error) {
+        this.logger.error({ message: 'Reconnect attempt failed', attempt, error: error?.message });
+        this.scheduleReconnect();
+      }
+    }, delay);
+  }
+
+  // Reconnecting keeps failing: stop claiming the instance is connected. Runs once per outage;
+  // the 'open' handling reports the instance as connected again when a retry succeeds.
+  private async reportReconnectFailure() {
+    if (this.reconnectFailureReported) {
+      return;
+    }
+    this.reconnectFailureReported = true;
+
+    try {
+      this.logger.warn({
+        message: `Reconnect failed ${this.reconnectAttempts} times, reporting instance as disconnected`,
+        instanceName: this.instance.name,
+      });
+
+      const statusCode = this.lastCloseStatusCode ?? DisconnectReason.connectionClosed;
+      const disconnectionObject = JSON.stringify({ reason: 'reconnect_failed', attempts: this.reconnectAttempts });
+      this.stateConnection = { state: 'close', statusReason: statusCode };
+
+      this.notifyDisconnected('system', statusCode, 'RECONNECT_FAILED');
+
+      this.sendDataWebhook(Events.STATUS_INSTANCE, {
+        instance: this.instance.name,
+        status: 'closed',
+        disconnectionAt: new Date(),
+        disconnectionReasonCode: statusCode,
+        disconnectionObject,
+      });
+
+      await this.prismaRepository.instance.update({
+        where: { id: this.instanceId },
+        data: {
+          connectionStatus: 'close',
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: statusCode,
+          disconnectionObject,
+        },
+      });
+
+      this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+    } catch (error) {
+      this.logger.error({ message: 'reportReconnectFailure failed', error: error?.message });
+    }
+  }
+
+  // --- "Connected but receiving nothing" alert (see SILENCE_ALERT_MS) ---
+
+  private toIst(time: number) {
+    return time ? `${new Date(time).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST` : 'never';
+  }
+
+  // Anything WhatsApp sends us that is not an echo of our own sends counts as inbound activity.
+  private recordInboundActivity(events: Partial<BaileysEventMap>) {
+    const upsert = events['messages.upsert'];
+    const updates = events['messages.update'];
+    const inbound =
+      !!upsert?.messages?.some((m) => !m.key?.fromMe) ||
+      !!updates?.some((u) => (u.update?.status ?? 0) >= proto.WebMessageInfo.Status.DELIVERY_ACK) ||
+      !!events['message-receipt.update']?.length ||
+      !!events['presence.update'];
+
+    if (inbound) {
+      this.lastInboundAt = Date.now();
+      this.silenceAlerted = false;
+    }
+  }
+
+  private recordSent() {
+    const now = Date.now();
+    this.lastSentAt = now;
+    this.sentTimestamps.push(now);
+    const windowStart = now - BaileysStartupService.SILENCE_ALERT_MS;
+    while (this.sentTimestamps.length && this.sentTimestamps[0] < windowStart) {
+      this.sentTimestamps.shift();
+    }
+  }
+
+  private startSilenceWatch() {
+    this.stopSilenceWatch();
+    if (!BaileysStartupService.SILENCE_ALERT_MS) {
+      return;
+    }
+    // Measure silence from the moment of connecting, not from an older session.
+    this.lastInboundAt = Date.now();
+    this.sentTimestamps = [];
+    this.silenceAlerted = false;
+    this.silenceTimer = setInterval(() => this.checkSilence(), BaileysStartupService.SILENCE_CHECK_INTERVAL_MS);
+    this.silenceTimer.unref?.();
+  }
+
+  private stopSilenceWatch() {
+    if (this.silenceTimer) {
+      clearInterval(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+  }
+
+  private checkSilence() {
+    try {
+      if (this.stateConnection?.state !== 'open' || this.silenceAlerted) {
+        return;
+      }
+
+      const now = Date.now();
+      const silenceMs = now - this.lastInboundAt;
+      const windowStart = now - BaileysStartupService.SILENCE_ALERT_MS;
+      const sentInWindow = this.sentTimestamps.filter((t) => t >= windowStart).length;
+
+      if (silenceMs < BaileysStartupService.SILENCE_ALERT_MS || sentInWindow < BaileysStartupService.SILENCE_ALERT_MIN_SENT) {
+        return;
+      }
+
+      // One alert per silent period; inbound activity re-arms it.
+      this.silenceAlerted = true;
+      this.logger.warn({
+        message: 'Instance is connected but nothing has been received from WhatsApp',
+        silentMinutes: Math.round(silenceMs / 60_000),
+        sentInWindow,
+        instanceName: this.instance.name,
+      });
+
+      this.notifyDisconnected('system', null, 'NOT_RECEIVING', [
+        ['Nothing received for', `${Math.round(silenceMs / 60_000)} minutes`],
+        ['Last activity received', this.toIst(this.lastInboundAt)],
+        [`Messages sent in the last ${Math.round(BaileysStartupService.SILENCE_ALERT_MS / 60_000)} min`, String(sentInWindow)],
+        ['Last message sent', this.toIst(this.lastSentAt)],
+      ]);
+    } catch (error) {
+      this.logger.error({ message: 'checkSilence failed', error: error?.message });
+    }
+  }
+
   public async logoutInstance() {
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
+    this.stopSilenceWatch();
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
     this.messageProcessor.onDestroy();
 
@@ -493,6 +734,8 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'close') {
+      this.stopSilenceWatch();
+
       // Check if instance is being deleted or session is ending
       if (this.isDeleting || this.endSession) {
         this.logger.info('Instance is being deleted/ended, skipping reconnection attempt');
@@ -528,13 +771,30 @@ export class BaileysStartupService extends ChannelStartupService {
       });
 
       if (shouldReconnect) {
-        // Add 3 second delay before reconnection to prevent rapid reconnection loops
-        this.logger.info('Reconnecting in 3 seconds...');
-        setTimeout(async () => {
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, 3000);
+        this.lastCloseStatusCode = statusCode ?? null;
+
+        // 500 = badSession. It reconnects, but WhatsApp may then stop delivering to the session
+        // while it shows as connected (seen in production), so warn the team.
+        if (statusCode === DisconnectReason.badSession) {
+          this.notifyDisconnected('whatsapp', statusCode, 'BAD_SESSION_WARNING', [
+            ['Last activity received', this.toIst(this.lastInboundAt)],
+            ['Last message sent', this.toIst(this.lastSentAt)],
+          ]);
+        }
+
+        // While reconnecting the DB must not keep claiming 'open'. Once the outage has been
+        // reported as a disconnection, leave the 'close' status in place.
+        if (!this.reconnectFailureReported) {
+          await this.prismaRepository.instance
+            .update({ where: { id: this.instanceId }, data: { connectionStatus: 'connecting' } })
+            .catch((error) => this.logger.error({ message: 'Failed to set connecting status', error: error?.message }));
+        }
+
+        // Retries with growing delays until it reconnects (the first attempt after 3 seconds).
+        this.scheduleReconnect();
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
+        this.notifyDisconnected('whatsapp', statusCode);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
           instance: this.instance.name,
           status: 'closed',
@@ -598,6 +858,7 @@ export class BaileysStartupService extends ChannelStartupService {
       if (instancList) {
         console.log('Duplicate number connected');
 
+        this.notifyDisconnected('system', null, 'DUPLICATE_NUMBER');
         return this.logoutInstance();
       }
       this.logger.info(
@@ -622,6 +883,12 @@ export class BaileysStartupService extends ChannelStartupService {
           connectionStatus: 'open',
         },
       });
+
+      // Connected again: reset the reconnect bookkeeping and watch for "receiving nothing".
+      this.reconnectAttempts = 0;
+      this.reconnectFailureReported = false;
+      this.lastCloseStatusCode = null;
+      this.startSilenceWatch();
 
       if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
         this.chatwootService.eventWhatsapp(
@@ -1298,6 +1565,13 @@ export class BaileysStartupService extends ChannelStartupService {
           this.historySyncChatCount = 0;
           this.historySyncContactCount = 0;
           this.historySyncLastProgress = -1;
+
+          // The message-id set is only needed while this sync runs. Chatwoot clears it itself
+          // after its import; without Chatwoot nothing did, so one set per instance stayed in
+          // memory for good (all of its message ids), growing with every new instance.
+          if (!this.configService.get<Chatwoot>('CHATWOOT').ENABLED) {
+            chatwootImport.deleteRepositoryMessagesCache(instance);
+          }
         }
 
         await this.contactHandle['contacts.upsert'](
@@ -1716,7 +1990,6 @@ export class BaileysStartupService extends ChannelStartupService {
 
             messageRaw.key.addressingMode = 'pn';
           }
-          console.log(messageRaw);
 
           this.sendDataWebhook(Events.MESSAGES_UPSERT, messageRaw);
 
@@ -2154,6 +2427,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
   private eventHandler() {
     this.client.ev.process(async (events) => {
+      // Synchronously, before queueing: is WhatsApp still delivering to this session?
+      this.recordInboundActivity(events);
+
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
@@ -2782,6 +3058,8 @@ export class BaileysStartupService extends ChannelStartupService {
       if (Long.isLong(messageSent?.messageTimestamp)) {
         messageSent.messageTimestamp = messageSent.messageTimestamp?.toNumber();
       }
+
+      this.recordSent();
 
       const messageRaw = this.prepareMessage(messageSent) as any;
 
