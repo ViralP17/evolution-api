@@ -422,10 +422,13 @@ export class BaileysStartupService extends ChannelStartupService {
         disconnectionObject,
       });
 
+      // 'connecting', not 'close': the session itself was not logged out, and on startup the
+      // monitor only restores instances stored as open/connecting. Storing 'close' here left
+      // instances that could still reconnect disconnected for good after a container restart.
       await this.prismaRepository.instance.update({
         where: { id: this.instanceId },
         data: {
-          connectionStatus: 'close',
+          connectionStatus: 'connecting',
           disconnectionAt: new Date(),
           disconnectionReasonCode: statusCode,
           disconnectionObject,
@@ -446,17 +449,22 @@ export class BaileysStartupService extends ChannelStartupService {
 
   // Anything WhatsApp sends us that is not an echo of our own sends counts as inbound activity.
   private recordInboundActivity(events: Partial<BaileysEventMap>) {
-    const upsert = events['messages.upsert'];
-    const updates = events['messages.update'];
-    const inbound =
-      !!upsert?.messages?.some((m) => !m.key?.fromMe) ||
-      !!updates?.some((u) => (u.update?.status ?? 0) >= proto.WebMessageInfo.Status.DELIVERY_ACK) ||
-      !!events['message-receipt.update']?.length ||
-      !!events['presence.update'];
+    // Runs before the events are queued for processing: it must never throw, or they would be lost.
+    try {
+      const upsert = events['messages.upsert'];
+      const updates = events['messages.update'];
+      const inbound =
+        !!upsert?.messages?.some((m) => !m.key?.fromMe) ||
+        !!updates?.some((u) => (u.update?.status ?? 0) >= proto.WebMessageInfo.Status.DELIVERY_ACK) ||
+        !!events['message-receipt.update']?.length ||
+        !!events['presence.update'];
 
-    if (inbound) {
-      this.lastInboundAt = Date.now();
-      this.silenceAlerted = false;
+      if (inbound) {
+        this.lastInboundAt = Date.now();
+        this.silenceAlerted = false;
+      }
+    } catch {
+      // ignore: this is bookkeeping for an alert only
     }
   }
 
@@ -748,8 +756,13 @@ export class BaileysStartupService extends ChannelStartupService {
       const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406, 408];
 
       // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
-      // This prevents infinite loop that blocks QR code generation
-      const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
+      // This prevents infinite loop that blocks QR code generation.
+      // A session that was already scanned (creds.me set) is never "initial": after a restart its
+      // first connect can fail while WhatsApp has problems, and it must keep retrying, not wait for a QR.
+      const isInitialConnection =
+        !this.instance.wuid &&
+        !this.instance.authState?.state?.creds?.me?.id &&
+        (this.instance.qrcode?.count ?? 0) === 0;
 
       if (isInitialConnection) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
@@ -783,7 +796,7 @@ export class BaileysStartupService extends ChannelStartupService {
         }
 
         // While reconnecting the DB must not keep claiming 'open'. Once the outage has been
-        // reported as a disconnection, leave the 'close' status in place.
+        // reported (already stored as 'connecting'), there is nothing to update.
         if (!this.reconnectFailureReported) {
           await this.prismaRepository.instance
             .update({ where: { id: this.instanceId }, data: { connectionStatus: 'connecting' } })
