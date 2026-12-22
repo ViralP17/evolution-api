@@ -1,4 +1,11 @@
-import { sendDisconnectEmail } from '@api/services/instance-disconnect.mailer';
+import {
+  CrmNotification,
+  DisconnectReasonType,
+  DisconnectTrigger,
+  InstanceWebhookInfo,
+  isWarning,
+  sendDisconnectEmail,
+} from '@api/services/instance-disconnect.mailer';
 import { WebhookUrlParserUtil } from '@api/utils/webhook-url-parser.util';
 import { configService, HttpServer } from '@config/env.config';
 import { Logger } from '@config/logger.config';
@@ -21,7 +28,12 @@ import axios from 'axios';
  * WebhookUrlParserUtil extracts for SQS — and sent in the JSON body.
  *
  * Not sent for transient drops that auto-reconnect (428, 515, 440), nor for instance deletion
- * (that stays on the standard `instance.delete` event).
+ * (that stays on the standard `instance.delete` event), nor for warnings (BAD_SESSION_WARNING,
+ * NOT_RECEIVING): the instance is still connected then, so those are emailed to the team only.
+ *
+ * The team email (instance-disconnect.mailer.ts) is sent whatever happens to the webhook and
+ * says whether the CRM was notified. One email after the first delivery attempt (delivered, or
+ * failed and retrying); a second one only if every retry fails.
  *
  * The receiver is untrusted: nothing here may crash the process or slow WhatsApp. Callers never
  * await this; every async path is caught; requests have a hard total deadline, no redirects,
@@ -30,9 +42,7 @@ import axios from 'axios';
 
 export const DISCONNECT_WEBHOOK_EVENT = 'connection.update';
 
-export type DisconnectTrigger = 'whatsapp' | 'manual' | 'system';
-
-export type DisconnectReasonType = 'MANUAL_LOGOUT' | 'DUPLICATE_NUMBER' | 'RECONNECT_FAILED';
+export type { DisconnectReasonType, DisconnectTrigger };
 
 export type InstanceDisconnectedInput = {
   instanceName: string;
@@ -40,11 +50,14 @@ export type InstanceDisconnectedInput = {
   ownerJid?: string | null;
   profileName?: string | null;
   apikey?: string | null;
+  connectionState?: string | null;
   trigger: DisconnectTrigger;
   reasonCode?: number | null;
   reasonType?: DisconnectReasonType;
-  // Returns the instance's own webhook URL, which carries its `userid` / `dbname`.
-  resolveWebhookUrl: () => Promise<string | null | undefined>;
+  // Extra facts for the email only (e.g. last message received / sent).
+  details?: [string, string][];
+  // Returns the instance's own webhook; its URL carries the `userid` / `dbname`.
+  resolveWebhook: () => Promise<InstanceWebhookInfo>;
 };
 
 const logger = new Logger('InstanceDisconnectNotifier');
@@ -55,6 +68,7 @@ const MAX_RESPONSE_BYTES = 64 * 1024;
 
 // Delay before each retry: 5s, 20s, 1m, 3m, 10m — 6 attempts over ~14 minutes.
 const RETRY_DELAYS_MS = [5_000, 20_000, 60_000, 180_000, 600_000];
+const RETRY_TOTAL_MINUTES = Math.round(RETRY_DELAYS_MS.reduce((sum, delay) => sum + delay, 0) / 60_000);
 
 // Upper bound on deliveries running or waiting to retry, so a dead receiver during a
 // mass disconnect cannot pile up timers and sockets without limit.
@@ -205,7 +219,43 @@ function responseSnippet(failure: any): string | undefined {
   return (typeof data === 'string' ? data : JSON.stringify(data)).slice(0, 500);
 }
 
-async function deliver(job: Job, url: string, payload: Payload, attempt: number): Promise<void> {
+// What the team email needs besides the webhook result. `webhook`, once looked up, is reused so
+// the email does not query the DB a second time.
+type EmailContext = { input: InstanceDisconnectedInput; webhook?: InstanceWebhookInfo };
+
+function emailTeam(ctx: EmailContext, crm: CrmNotification) {
+  const { input, webhook } = ctx;
+  sendDisconnectEmail({
+    instanceName: input.instanceName,
+    instanceId: input.instanceId,
+    ownerJid: input.ownerJid,
+    profileName: input.profileName,
+    connectionState: input.connectionState,
+    trigger: input.trigger,
+    statusCode: input.reasonCode,
+    reasonType: input.reasonType,
+    details: input.details,
+    resolveWebhook: webhook !== undefined ? async () => webhook : input.resolveWebhook,
+    crm,
+  });
+}
+
+function failureSummary(failure: any): string {
+  const status = failure?.response?.status;
+  return status ? `HTTP ${status}` : failure?.message || 'unknown error';
+}
+
+// Receiver URL without credentials or query string, for the email.
+function safeUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '-';
+  }
+}
+
+async function deliver(job: Job, ctx: EmailContext, url: string, payload: Payload, attempt: number): Promise<void> {
   let failure: any = null;
   try {
     await http.post(url, payload, {
@@ -226,7 +276,11 @@ async function deliver(job: Job, url: string, payload: Payload, attempt: number)
   if (!failure) {
     release(job);
     logger.log({ message: 'disconnect webhook delivered', instance: payload.instance, attempt: attempt + 1 });
-    sendDisconnectEmail(payload, { url, attempt: attempt + 1, at: new Date() });
+    // After a failed first attempt the team already got a "retrying" email; that email says no
+    // further email means the retries worked, so a late success is not emailed.
+    if (attempt === 0) {
+      emailTeam(ctx, { status: 'delivered', text: `Yes, disconnect webhook delivered to ${safeUrl(url)}` });
+    }
     return;
   }
 
@@ -242,6 +296,10 @@ async function deliver(job: Job, url: string, payload: Payload, attempt: number)
       response: responseSnippet(failure),
       payload,
     });
+    emailTeam(ctx, {
+      status: 'failed',
+      text: `NO: the disconnect webhook to ${safeUrl(url)} FAILED after ${attempt + 1} attempts (${failureSummary(failure)})`,
+    });
     return;
   }
 
@@ -253,37 +311,48 @@ async function deliver(job: Job, url: string, payload: Payload, attempt: number)
     status: failure?.response?.status,
     response: responseSnippet(failure),
   });
+  if (attempt === 0) {
+    emailTeam(ctx, {
+      status: 'retrying',
+      text:
+        `Not yet: the first attempt to ${safeUrl(url)} failed (${failureSummary(failure)}). Retrying for about ` +
+        `${RETRY_TOTAL_MINUTES} minutes; another email follows only if every attempt fails.`,
+    });
+  }
   setTimeout(() => {
-    deliver(job, url, payload, attempt + 1).catch(() => release(job));
+    deliver(job, ctx, url, payload, attempt + 1).catch(() => release(job));
   }, delay);
 }
 
 async function run(job: Job, baseUrl: string, input: InstanceDisconnectedInput): Promise<void> {
-  const webhookUrl = await withTimeout(Promise.resolve().then(input.resolveWebhookUrl), LOOKUP_TIMEOUT_MS).catch(
-    (error) => {
-      logger.warn({
-        message: 'disconnect webhook: webhook lookup failed',
-        instance: input.instanceName,
-        error: error?.message,
-      });
-      return null;
-    },
-  );
+  const webhook = await withTimeout(Promise.resolve().then(input.resolveWebhook), LOOKUP_TIMEOUT_MS).catch((error) => {
+    logger.warn({
+      message: 'disconnect webhook: webhook lookup failed',
+      instance: input.instanceName,
+      error: error?.message,
+    });
+    return null;
+  });
+  const ctx: EmailContext = { input, webhook };
 
-  const tenant = WebhookUrlParserUtil.extractParamsFromUrl(webhookUrl ?? undefined);
+  const tenant = WebhookUrlParserUtil.extractParamsFromUrl(webhook?.url ?? undefined);
   if (!tenant.dbname) {
     release(job);
     logger.warn({
       message: 'disconnect webhook NOT sent: instance webhook URL has no dbname',
       instance: input.instanceName,
-      webhookUrl: webhookUrl ?? null,
+      webhookUrl: webhook?.url ?? null,
+    });
+    emailTeam(ctx, {
+      status: 'not_sent',
+      text: "No: no dbname found in this instance's webhook URL, so the disconnect webhook was not sent",
     });
     return;
   }
 
   // `userid` / `dbname` travel in the JSON body only — the receiver reads them from there,
   // and adding them to the query string makes it fail.
-  await deliver(job, baseUrl, buildPayload(input, tenant), 0);
+  await deliver(job, ctx, baseUrl, buildPayload(input, tenant), 0);
 }
 
 /**
@@ -291,15 +360,41 @@ async function run(job: Job, baseUrl: string, input: InstanceDisconnectedInput):
  */
 export function notifyInstanceDisconnected(input: InstanceDisconnectedInput): void {
   try {
-    const baseUrl = process.env.INSTANCE_DISCONNECT_WEBHOOK_URL?.trim();
-    if (!baseUrl) {
+    // Warnings: the instance is still connected, so email the team only, never tell the CRM it
+    // disconnected. The mailer has its own per-instance dedupe.
+    if (isWarning(input.reasonType)) {
+      emailTeam(
+        { input },
+        { status: 'not_applicable', text: 'Not needed: warning only, the instance is still connected' },
+      );
       return;
     }
-    new URL(baseUrl); // reject a malformed env value up front
 
+    // One disconnect can surface through more than one code path: report it once, webhook and email.
     const now = Date.now();
     const previous = lastSentAt.get(input.instanceId);
     if (previous && now - previous < DEDUPE_WINDOW_MS) {
+      return;
+    }
+    pruneDedupe(now);
+    lastSentAt.set(input.instanceId, now);
+
+    const baseUrl = process.env.INSTANCE_DISCONNECT_WEBHOOK_URL?.trim();
+    if (!baseUrl) {
+      emailTeam(
+        { input },
+        { status: 'not_sent', text: 'No: INSTANCE_DISCONNECT_WEBHOOK_URL is not set on this server' },
+      );
+      return;
+    }
+    try {
+      new URL(baseUrl);
+    } catch {
+      logger.error({ message: 'disconnect webhook NOT sent: INSTANCE_DISCONNECT_WEBHOOK_URL is not a valid URL' });
+      emailTeam(
+        { input },
+        { status: 'not_sent', text: 'No: INSTANCE_DISCONNECT_WEBHOOK_URL on this server is not a valid URL' },
+      );
       return;
     }
 
@@ -313,11 +408,16 @@ export function notifyInstanceDisconnected(input: InstanceDisconnectedInput): vo
         droppedSinceLog = 0;
         lastDropLogAt = now;
       }
+      emailTeam(
+        { input },
+        {
+          status: 'not_sent',
+          text: `No: ${inFlight} disconnect webhooks were already pending, so this one was dropped`,
+        },
+      );
       return;
     }
 
-    pruneDedupe(now);
-    lastSentAt.set(input.instanceId, now);
     inFlight++;
     const job: Job = { released: false };
     run(job, baseUrl, input).catch((error) => {

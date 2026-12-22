@@ -100,6 +100,7 @@ import { useMultiFileAuthStateRedisDb } from '@utils/use-multi-file-auth-state-r
 import axios from 'axios';
 import makeWASocket, {
   AnyMessageContent,
+  BaileysEventMap,
   BinaryNode,
   BufferedEventData,
   BufferJSON,
@@ -262,8 +263,10 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private authStateProvider: AuthStateProvider;
-  private readonly msgRetryCounterCache: CacheStore = new NodeCache();
-  private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
+  // NodeCache TTLs are in seconds. These match Baileys' own defaults (DEFAULT_CACHE_TTLS);
+  // without a TTL, or with one in milliseconds, entries piled up and the heap ran out.
+  private readonly msgRetryCounterCache: CacheStore = new NodeCache({ stdTTL: 60 * 60 }); // 1 hour
+  private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 5 * 60, useClones: false }); // 5 minutes
   private endSession = false;
   private isDeleting = false; // Flag to prevent reconnection during deletion
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
@@ -308,6 +311,22 @@ export class BaileysStartupService extends ChannelStartupService {
   private healthCheckFailures = 0;
   private healthCheckRunning = false;
 
+  // "Connected but receiving nothing" alert (email only, never acts on the session). WhatsApp can
+  // stop serving a session that still shows as open: sending keeps working but nothing comes in,
+  // which the health check above does not catch (its lookup still succeeds).
+  // If the instance sent at least WA_SILENCE_ALERT_MIN_SENT messages and received nothing at all
+  // (incoming messages, delivery/read receipts, presence) for WA_SILENCE_ALERT_MINUTES, email the team.
+  // WA_SILENCE_ALERT_MINUTES=0 disables it.
+  private static readonly SILENCE_ALERT_MS =
+    (Number.parseInt(process.env.WA_SILENCE_ALERT_MINUTES ?? '60') || 0) * 60_000;
+  private static readonly SILENCE_ALERT_MIN_SENT = Number.parseInt(process.env.WA_SILENCE_ALERT_MIN_SENT ?? '3') || 3;
+  private static readonly SILENCE_CHECK_INTERVAL_MS = 5 * 60_000;
+  private lastInboundAt = 0;
+  private lastSentAt = 0;
+  private sentTimestamps: number[] = [];
+  private silenceTimer: NodeJS.Timeout | null = null;
+  private silenceAlerted = false;
+
   public stateConnection: wa.StateConnection = { state: 'close' };
 
   public phoneNumber: string;
@@ -316,12 +335,14 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.stateConnection;
   }
 
-  // Sends our disconnect webhook (see instance-disconnect.notifier.ts).
+  // Reports a disconnection: disconnect webhook to the CRM plus an email to the team; warnings
+  // (BAD_SESSION_WARNING, NOT_RECEIVING) are emailed only (see instance-disconnect.notifier.ts).
   // Must be called before logoutInstance(), while the session creds are still in memory.
   public notifyDisconnected(
     trigger: DisconnectTrigger,
     reasonCode?: number | null,
     reasonType?: DisconnectReasonType,
+    details?: [string, string][],
   ) {
     // Called from inside the disconnect/logout flows, so it must never throw into them.
     try {
@@ -331,17 +352,23 @@ export class BaileysStartupService extends ChannelStartupService {
         return;
       }
 
+      const instanceId = this.instanceId;
       notifyInstanceDisconnected({
         instanceName: this.instance.name,
-        instanceId: this.instanceId,
+        instanceId,
         ownerJid: this.instance.wuid || this.instance.ownerJid,
         profileName: this.instance.profileName,
         apikey: this.instance.token,
+        connectionState: this.stateConnection?.state,
         trigger,
         reasonCode,
         reasonType,
-        resolveWebhookUrl: async () =>
-          (await this.prismaRepository.webhook.findUnique({ where: { instanceId: this.instanceId } }))?.url,
+        details,
+        // The webhook identifies the customer (CRM host, userid, dbname).
+        resolveWebhook: async () => {
+          const webhook = await this.prismaRepository.webhook.findUnique({ where: { instanceId } });
+          return webhook ? { url: webhook.url, enabled: webhook.enabled } : null;
+        },
       });
     } catch (error) {
       this.logger.error({ message: 'notifyDisconnected failed', error: error?.message });
@@ -402,10 +429,13 @@ export class BaileysStartupService extends ChannelStartupService {
 
       this.notifyDisconnected('system', this.lastCloseStatusCode, 'RECONNECT_FAILED');
 
+      // 'connecting', not 'close': the session itself was not logged out, and on startup the
+      // monitor only restores instances stored as open/connecting. Storing 'close' here left
+      // instances that could still reconnect disconnected for good after a container restart.
       await this.prismaRepository.instance.update({
         where: { id: this.instanceId },
         data: {
-          connectionStatus: 'close',
+          connectionStatus: 'connecting',
           disconnectionAt: new Date(),
           disconnectionReasonCode: this.lastCloseStatusCode,
           disconnectionObject: JSON.stringify({ reason: 'reconnect_failed', attempts: this.reconnectAttempts }),
@@ -485,12 +515,113 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  // --- "Connected but receiving nothing" alert (see SILENCE_ALERT_MS) ---
+
+  private toIst(time: number) {
+    return time
+      ? `${new Date(time).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST`
+      : 'never';
+  }
+
+  // Anything WhatsApp sends us that is not an echo of our own sends counts as inbound activity.
+  private recordInboundActivity(events: Partial<BaileysEventMap>) {
+    // Runs before the events are queued for processing: it must never throw, or they would be lost.
+    try {
+      const upsert = events['messages.upsert'];
+      const updates = events['messages.update'];
+      const inbound =
+        !!upsert?.messages?.some((m) => !m.key?.fromMe) ||
+        !!updates?.some((u) => (u.update?.status ?? 0) >= proto.WebMessageInfo.Status.DELIVERY_ACK) ||
+        !!events['message-receipt.update']?.length ||
+        !!events['presence.update'];
+
+      if (inbound) {
+        this.lastInboundAt = Date.now();
+        this.silenceAlerted = false;
+      }
+    } catch {
+      // ignore: this is bookkeeping for an alert only
+    }
+  }
+
+  private recordSent() {
+    const now = Date.now();
+    this.lastSentAt = now;
+    this.sentTimestamps.push(now);
+    const windowStart = now - BaileysStartupService.SILENCE_ALERT_MS;
+    while (this.sentTimestamps.length && this.sentTimestamps[0] < windowStart) {
+      this.sentTimestamps.shift();
+    }
+  }
+
+  private startSilenceWatch() {
+    this.stopSilenceWatch();
+    if (!BaileysStartupService.SILENCE_ALERT_MS) {
+      return;
+    }
+    // Measure silence from the moment of connecting, not from an older session.
+    this.lastInboundAt = Date.now();
+    this.sentTimestamps = [];
+    this.silenceAlerted = false;
+    this.silenceTimer = setInterval(() => this.checkSilence(), BaileysStartupService.SILENCE_CHECK_INTERVAL_MS);
+    this.silenceTimer.unref?.();
+  }
+
+  private stopSilenceWatch() {
+    if (this.silenceTimer) {
+      clearInterval(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+  }
+
+  private checkSilence() {
+    try {
+      if (this.stateConnection?.state !== 'open' || this.silenceAlerted) {
+        return;
+      }
+
+      const now = Date.now();
+      const silenceMs = now - this.lastInboundAt;
+      const windowStart = now - BaileysStartupService.SILENCE_ALERT_MS;
+      const sentInWindow = this.sentTimestamps.filter((t) => t >= windowStart).length;
+
+      if (
+        silenceMs < BaileysStartupService.SILENCE_ALERT_MS ||
+        sentInWindow < BaileysStartupService.SILENCE_ALERT_MIN_SENT
+      ) {
+        return;
+      }
+
+      // One alert per silent period; inbound activity re-arms it.
+      this.silenceAlerted = true;
+      this.logger.warn({
+        message: 'Instance is connected but nothing has been received from WhatsApp',
+        silentMinutes: Math.round(silenceMs / 60_000),
+        sentInWindow,
+        instanceName: this.instance.name,
+      });
+
+      this.notifyDisconnected('system', null, 'NOT_RECEIVING', [
+        ['Nothing received for', `${Math.round(silenceMs / 60_000)} minutes`],
+        ['Last activity received', this.toIst(this.lastInboundAt)],
+        [
+          `Messages sent in the last ${Math.round(BaileysStartupService.SILENCE_ALERT_MS / 60_000)} min`,
+          String(sentInWindow),
+        ],
+        ['Last message sent', this.toIst(this.lastSentAt)],
+      ]);
+    } catch (error) {
+      this.logger.error({ message: 'checkSilence failed', error: error?.message });
+    }
+  }
+
   public async logoutInstance() {
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
 
     this.stopHealthCheck();
+    this.stopSilenceWatch();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -695,6 +826,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
     if (connection === 'close') {
       this.stopHealthCheck();
+      this.stopSilenceWatch();
 
       // Check if instance is being deleted or session is ending
       if (this.isDeleting || this.endSession) {
@@ -708,8 +840,13 @@ export class BaileysStartupService extends ChannelStartupService {
       const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406, 408];
 
       // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
-      // This prevents infinite loop that blocks QR code generation
-      const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
+      // This prevents infinite loop that blocks QR code generation.
+      // A session that was already scanned (creds.me set) is never "initial": after a restart its
+      // first connect can fail while WhatsApp has problems, and it must keep retrying, not wait for a QR.
+      const isInitialConnection =
+        !this.instance.wuid &&
+        !this.instance.authState?.state?.creds?.me?.id &&
+        (this.instance.qrcode?.count ?? 0) === 0;
 
       if (isInitialConnection) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
@@ -733,8 +870,18 @@ export class BaileysStartupService extends ChannelStartupService {
       if (shouldReconnect) {
         this.lastCloseStatusCode = statusCode ?? null;
 
+        // 500 = badSession. It reconnects, but WhatsApp may then stop delivering to the session
+        // while it shows as connected (seen in production), so warn the team. Only for a drop
+        // from a working connection: a retry failing with 500 again is covered by RECONNECT_FAILED.
+        if (statusCode === DisconnectReason.badSession && this.reconnectAttempts === 0) {
+          this.notifyDisconnected('whatsapp', statusCode, 'BAD_SESSION_WARNING', [
+            ['Last activity received', this.toIst(this.lastInboundAt)],
+            ['Last message sent', this.toIst(this.lastSentAt)],
+          ]);
+        }
+
         // While reconnecting the DB must not keep claiming 'open'. Once the outage has been
-        // reported as a disconnection, leave the 'close' status in place.
+        // reported (already stored as 'connecting'), there is nothing to update.
         if (!this.reconnectFailureReported) {
           await this.prismaRepository.instance
             .update({ where: { id: this.instanceId }, data: { connectionStatus: 'connecting' } })
@@ -839,6 +986,7 @@ export class BaileysStartupService extends ChannelStartupService {
       this.reconnectFailureReported = false;
       this.lastCloseStatusCode = null;
       this.startHealthCheck();
+      this.startSilenceWatch();
 
       if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
         this.chatwootService.eventWhatsapp(
@@ -1503,10 +1651,6 @@ export class BaileysStartupService extends ChannelStartupService {
         const filteredContacts = contacts.filter((c) => !!c.notify || !!c.name);
         this.historySyncContactCount += filteredContacts.length;
 
-        await this.contactHandle['contacts.upsert'](
-          filteredContacts.map((c) => ({ id: c.id, name: c.name ?? c.notify })),
-        );
-
         if (normalizedProgress === 100) {
           this.sendDataWebhook(Events.MESSAGING_HISTORY_SET, {
             messageCount: this.historySyncMessageCount,
@@ -1519,6 +1663,13 @@ export class BaileysStartupService extends ChannelStartupService {
           this.historySyncChatCount = 0;
           this.historySyncContactCount = 0;
           this.historySyncLastProgress = -1;
+
+          // The message-id set is only needed while this sync runs. Chatwoot clears it itself
+          // after its import; without Chatwoot nothing did, so one set per instance stayed in
+          // memory for good (all of its message ids), growing with every new instance.
+          if (!this.configService.get<Chatwoot>('CHATWOOT').ENABLED) {
+            chatwootImport.deleteRepositoryMessagesCache(instance);
+          }
         }
 
         await this.contactHandle['contacts.upsert'](
@@ -1854,7 +2005,6 @@ export class BaileysStartupService extends ChannelStartupService {
                   if (!hasRealMedia) {
                     this.logger.warn('Message detected as media but contains no valid media content');
                   } else {
-                    console.log('Processing media upload for message:', message);
                     const media = await this.getBase64FromMediaMessage({ message }, true);
 
                     if (!media) {
@@ -1943,7 +2093,6 @@ export class BaileysStartupService extends ChannelStartupService {
 
             messageRaw.key.addressingMode = 'pn';
           }
-          console.log(messageRaw);
 
           this.sendDataWebhook(Events.MESSAGES_UPSERT, messageRaw);
 
@@ -2381,6 +2530,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
   private eventHandler() {
     this.client.ev.process(async (events) => {
+      // Synchronously, before queueing: is WhatsApp still delivering to this session?
+      this.recordInboundActivity(events);
+
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
@@ -3009,6 +3161,8 @@ export class BaileysStartupService extends ChannelStartupService {
       if (Long.isLong(messageSent?.messageTimestamp)) {
         messageSent.messageTimestamp = messageSent.messageTimestamp?.toNumber();
       }
+
+      this.recordSent();
 
       const messageRaw = this.prepareMessage(messageSent) as any;
 
