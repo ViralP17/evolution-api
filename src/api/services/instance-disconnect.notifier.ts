@@ -66,8 +66,12 @@ const TIMEOUT_MS = Number(process.env.INSTANCE_DISCONNECT_WEBHOOK_TIMEOUT_MS) ||
 const LOOKUP_TIMEOUT_MS = 5_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
-// Delay before each retry: 5s, 20s, 1m, 3m, 10m — 6 attempts over ~14 minutes.
-const RETRY_DELAYS_MS = [5_000, 20_000, 60_000, 180_000, 600_000];
+// Total attempts including the first; default 1 = no retry. A receiver that is only slow has often
+// already processed the request when we time out, so every retry can alert the customer again.
+const MAX_ATTEMPTS = Math.max(1, Math.floor(Number(process.env.INSTANCE_DISCONNECT_WEBHOOK_MAX_ATTEMPTS)) || 1);
+
+// Delay before each retry: 5s, 20s, 1m, 3m, 10m (so at most 6 attempts over ~14 minutes).
+const RETRY_DELAYS_MS = [5_000, 20_000, 60_000, 180_000, 600_000].slice(0, MAX_ATTEMPTS - 1);
 const RETRY_TOTAL_MINUTES = Math.round(RETRY_DELAYS_MS.reduce((sum, delay) => sum + delay, 0) / 60_000);
 
 // Upper bound on deliveries running or waiting to retry, so a dead receiver during a
@@ -289,7 +293,7 @@ async function deliver(job: Job, ctx: EmailContext, url: string, payload: Payloa
     release(job);
     // Full payload is logged so the event can be replayed by hand.
     logger.error({
-      message: `disconnect webhook delivery FAILED after ${attempt + 1} attempts`,
+      message: `disconnect webhook delivery FAILED after ${attempt + 1} attempt(s)`,
       url,
       error: failure?.message,
       status: failure?.response?.status,
@@ -298,7 +302,7 @@ async function deliver(job: Job, ctx: EmailContext, url: string, payload: Payloa
     });
     emailTeam(ctx, {
       status: 'failed',
-      text: `NO: the disconnect webhook to ${safeUrl(url)} FAILED after ${attempt + 1} attempts (${failureSummary(failure)})`,
+      text: `NO: the disconnect webhook to ${safeUrl(url)} FAILED after ${attempt + 1} attempt(s) (${failureSummary(failure)})`,
     });
     return;
   }
