@@ -13,6 +13,7 @@ import {
   ProfileStatusDto,
   ReadMessageDto,
   SendPresenceDto,
+  UpdateContactDto,
   UpdateMessageDto,
   WhatsAppNumberDto,
 } from '@api/dto/chat.dto';
@@ -20,6 +21,7 @@ import { InstanceDto } from '@api/dto/instance.dto';
 import { Query } from '@api/repository/repository.service';
 import { WAMonitoringService } from '@api/services/monitor.service';
 import { Contact, Message, MessageUpdate } from '@prisma/client';
+import { assertPublicMediaUrl } from '@utils/outboundAddress';
 
 export class ChatController {
   constructor(private readonly waMonitor: WAMonitoringService) {}
@@ -104,11 +106,16 @@ export class ChatController {
     return await this.waMonitor.waInstances[instanceName].updateProfileName(data.name);
   }
 
+  public async updateContact({ instanceName }: InstanceDto, data: UpdateContactDto) {
+    return await this.waMonitor.waInstances[instanceName].updateContact(data);
+  }
+
   public async updateProfileStatus({ instanceName }: InstanceDto, data: ProfileStatusDto) {
     return await this.waMonitor.waInstances[instanceName].updateProfileStatus(data.status);
   }
 
   public async updateProfilePicture({ instanceName }: InstanceDto, data: ProfilePictureDto) {
+    await assertPublicMediaUrl(data.picture);
     return await this.waMonitor.waInstances[instanceName].updateProfilePicture(data.picture);
   }
 

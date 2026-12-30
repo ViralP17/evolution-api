@@ -22,6 +22,7 @@ import { ROOT_DIR } from '@config/path.config';
 import { gateMiddleware, initializeRuntime, shutdown, startHeartbeat } from '@licensing/runtime';
 import { setDB } from '@licensing/store';
 import * as Sentry from '@sentry/node';
+import { isCorsOriginAllowed } from '@utils/corsOrigin';
 import { ServerUP } from '@utils/server-up';
 import axios from 'axios';
 import compression from 'compression';
@@ -62,10 +63,7 @@ async function bootstrap() {
     cors({
       origin(requestOrigin, callback) {
         const { ORIGIN } = configService.get<Cors>('CORS');
-        if (ORIGIN.includes('*')) {
-          return callback(null, true);
-        }
-        if (ORIGIN.indexOf(requestOrigin) !== -1) {
+        if (isCorsOriginAllowed(ORIGIN, requestOrigin)) {
           return callback(null, true);
         }
         return callback(new Error('Not allowed by CORS'));
@@ -170,6 +168,11 @@ async function bootstrap() {
     httpServer.TYPE = 'http';
     server = ServerUP[httpServer.TYPE];
   }
+
+  // Outlive the idle timeout of pooled clients and proxies, so they close idle sockets first and never reuse one
+  // as Node closes it (ECONNRESET). headersTimeout must stay above keepAliveTimeout.
+  server.keepAliveTimeout = httpServer.KEEPALIVE_TIMEOUT;
+  server.headersTimeout = httpServer.KEEPALIVE_TIMEOUT + 1000;
 
   eventManager.init(server);
 

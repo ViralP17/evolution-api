@@ -10,6 +10,7 @@ export type HttpServer = {
   URL: string;
   DISABLE_DOCS: boolean;
   DISABLE_MANAGER: boolean;
+  KEEPALIVE_TIMEOUT: number;
 };
 
 export type HttpMethods = 'POST' | 'GET' | 'PUT' | 'DELETE';
@@ -89,7 +90,7 @@ export type EventsRabbitmq = {
   LABELS_EDIT: boolean;
   LABELS_ASSOCIATION: boolean;
   GROUPS_UPSERT: boolean;
-  GROUP_UPDATE: boolean;
+  GROUPS_UPDATE: boolean;
   GROUP_PARTICIPANTS_UPDATE: boolean;
   CALL: boolean;
   TYPEBOT_START: boolean;
@@ -232,7 +233,7 @@ export type EventsWebhook = {
   LABELS_EDIT: boolean;
   LABELS_ASSOCIATION: boolean;
   GROUPS_UPSERT: boolean;
-  GROUP_UPDATE: boolean;
+  GROUPS_UPDATE: boolean;
   GROUP_PARTICIPANTS_UPDATE: boolean;
   CALL: boolean;
   TYPEBOT_START: boolean;
@@ -266,7 +267,7 @@ export type EventsPusher = {
   LABELS_EDIT: boolean;
   LABELS_ASSOCIATION: boolean;
   GROUPS_UPSERT: boolean;
-  GROUP_UPDATE: boolean;
+  GROUPS_UPDATE: boolean;
   GROUP_PARTICIPANTS_UPDATE: boolean;
   CALL: boolean;
   TYPEBOT_START: boolean;
@@ -329,8 +330,13 @@ export type Webhook = {
 };
 export type Pusher = { ENABLED: boolean; GLOBAL?: GlobalPusher; EVENTS: EventsPusher };
 export type ConfigSessionPhone = { CLIENT: string; NAME: string };
-export type Baileys = { VERSION?: string };
+export type Baileys = {
+  VERSION?: string;
+  VERSION_NEGATIVE_TTL_SECONDS: number;
+  RECONNECT: { MAX_ATTEMPTS: number; CIRCUIT_MAX_DROPS: number; CIRCUIT_WINDOW_MS: number; STABLE_MS: number };
+};
 export type QrCode = { LIMIT: number; COLOR: string };
+export type EvolutionBot = { ENABLED: boolean };
 export type Typebot = { ENABLED: boolean; API_VERSION: string; SEND_MEDIA_BASE64: boolean };
 export type Chatwoot = {
   ENABLED: boolean;
@@ -385,6 +391,11 @@ export type Proxy = {
   PROTOCOL?: string;
   USERNAME?: string;
   PASSWORD?: string;
+  CONNECT_TIMEOUT_MS: number;
+};
+
+export type Outbound = {
+  ALLOW_PRIVATE_NETWORK: boolean;
 };
 
 export type AudioConverter = {
@@ -413,6 +424,10 @@ export type Production = boolean;
 
 export interface Env {
   SERVER: HttpServer;
+  BOOT: {
+    CONNECT_CONCURRENCY: number;
+    CONNECT_JITTER_MS: number;
+  };
   CORS: Cors;
   SSL_CONF: SslConf;
   PROVIDER: ProviderSession;
@@ -433,6 +448,7 @@ export interface Env {
   CONFIG_SESSION_PHONE: ConfigSessionPhone;
   BAILEYS: Baileys;
   QRCODE: QrCode;
+  EVOLUTIONBOT: EvolutionBot;
   TYPEBOT: Typebot;
   CHATWOOT: Chatwoot;
   OPENAI: Openai;
@@ -446,6 +462,7 @@ export interface Env {
   METRICS: Metrics;
   TELEMETRY: Telemetry;
   PROXY: Proxy;
+  OUTBOUND: Outbound;
   AUDIO_CONVERTER: AudioConverter;
   FACEBOOK: Facebook;
   SENTRY: Sentry;
@@ -456,6 +473,11 @@ export interface Env {
 }
 
 export type Key = keyof Env;
+
+function nonNegativeInteger(value: string | undefined, fallback: number) {
+  const parsed = Number(value?.trim() || NaN);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
 
 export class ConfigService {
   constructor() {
@@ -478,6 +500,19 @@ export class ConfigService {
   }
 
   private envProcess(): Env {
+    // Must exceed the idle timeout of pooled clients (Go net/http: 90 s) so the client closes idle sockets first.
+    // Only positive integers are accepted; 0 would disable the timeout and negatives break headersTimeout.
+    const keepAliveTimeout = Number.parseInt(process.env?.SERVER_KEEPALIVE_TIMEOUT);
+
+    // Off by default: a deadline would start failing proxies that take longer to open a tunnel today.
+    const proxyConnectTimeout = Number(process.env.PROXY_CONNECT_TIMEOUT_MS?.trim() || '0');
+    const proxyConnectTimeoutMs =
+      Number.isInteger(proxyConnectTimeout) && proxyConnectTimeout >= 0 && proxyConnectTimeout <= 2_147_483_647
+        ? proxyConnectTimeout
+        : 0;
+
+    const versionNegativeTtl = Number(process.env.CONFIG_BAILEYS_VERSION_NEGATIVE_TTL_SECONDS);
+
     return {
       SERVER: {
         NAME: process.env?.SERVER_NAME || 'evolution',
@@ -486,6 +521,11 @@ export class ConfigService {
         URL: process.env.SERVER_URL,
         DISABLE_DOCS: process.env?.SERVER_DISABLE_DOCS === 'true',
         DISABLE_MANAGER: process.env?.SERVER_DISABLE_MANAGER === 'true',
+        KEEPALIVE_TIMEOUT: Number.isInteger(keepAliveTimeout) && keepAliveTimeout > 0 ? keepAliveTimeout : 95000,
+      },
+      BOOT: {
+        CONNECT_CONCURRENCY: Math.max(0, Number.parseInt(process.env.BOOT_CONNECT_CONCURRENCY, 10) || 0),
+        CONNECT_JITTER_MS: Math.max(0, Number.parseInt(process.env.BOOT_CONNECT_JITTER_MS, 10) || 0),
       },
       CORS: {
         ORIGIN: process.env.CORS_ORIGIN?.split(',') || ['*'],
@@ -556,7 +596,7 @@ export class ConfigService {
           LABELS_EDIT: process.env?.RABBITMQ_EVENTS_LABELS_EDIT === 'true',
           LABELS_ASSOCIATION: process.env?.RABBITMQ_EVENTS_LABELS_ASSOCIATION === 'true',
           GROUPS_UPSERT: process.env?.RABBITMQ_EVENTS_GROUPS_UPSERT === 'true',
-          GROUP_UPDATE: process.env?.RABBITMQ_EVENTS_GROUPS_UPDATE === 'true',
+          GROUPS_UPDATE: process.env?.RABBITMQ_EVENTS_GROUPS_UPDATE === 'true',
           GROUP_PARTICIPANTS_UPDATE: process.env?.RABBITMQ_EVENTS_GROUP_PARTICIPANTS_UPDATE === 'true',
           CALL: process.env?.RABBITMQ_EVENTS_CALL === 'true',
           TYPEBOT_START: process.env?.RABBITMQ_EVENTS_TYPEBOT_START === 'true',
@@ -594,7 +634,7 @@ export class ConfigService {
           LABELS_EDIT: process.env?.NATS_EVENTS_LABELS_EDIT === 'true',
           LABELS_ASSOCIATION: process.env?.NATS_EVENTS_LABELS_ASSOCIATION === 'true',
           GROUPS_UPSERT: process.env?.NATS_EVENTS_GROUPS_UPSERT === 'true',
-          GROUP_UPDATE: process.env?.NATS_EVENTS_GROUPS_UPDATE === 'true',
+          GROUPS_UPDATE: process.env?.NATS_EVENTS_GROUPS_UPDATE === 'true',
           GROUP_PARTICIPANTS_UPDATE: process.env?.NATS_EVENTS_GROUP_PARTICIPANTS_UPDATE === 'true',
           CALL: process.env?.NATS_EVENTS_CALL === 'true',
           TYPEBOT_START: process.env?.NATS_EVENTS_TYPEBOT_START === 'true',
@@ -680,7 +720,7 @@ export class ConfigService {
           LABELS_EDIT: process.env?.KAFKA_EVENTS_LABELS_EDIT === 'true',
           LABELS_ASSOCIATION: process.env?.KAFKA_EVENTS_LABELS_ASSOCIATION === 'true',
           GROUPS_UPSERT: process.env?.KAFKA_EVENTS_GROUPS_UPSERT === 'true',
-          GROUP_UPDATE: process.env?.KAFKA_EVENTS_GROUPS_UPDATE === 'true',
+          GROUPS_UPDATE: process.env?.KAFKA_EVENTS_GROUPS_UPDATE === 'true',
           GROUP_PARTICIPANTS_UPDATE: process.env?.KAFKA_EVENTS_GROUP_PARTICIPANTS_UPDATE === 'true',
           CALL: process.env?.KAFKA_EVENTS_CALL === 'true',
           TYPEBOT_START: process.env?.KAFKA_EVENTS_TYPEBOT_START === 'true',
@@ -746,7 +786,7 @@ export class ConfigService {
           LABELS_EDIT: process.env?.PUSHER_EVENTS_LABELS_EDIT === 'true',
           LABELS_ASSOCIATION: process.env?.PUSHER_EVENTS_LABELS_ASSOCIATION === 'true',
           GROUPS_UPSERT: process.env?.PUSHER_EVENTS_GROUPS_UPSERT === 'true',
-          GROUP_UPDATE: process.env?.PUSHER_EVENTS_GROUPS_UPDATE === 'true',
+          GROUPS_UPDATE: process.env?.PUSHER_EVENTS_GROUPS_UPDATE === 'true',
           GROUP_PARTICIPANTS_UPDATE: process.env?.PUSHER_EVENTS_GROUP_PARTICIPANTS_UPDATE === 'true',
           CALL: process.env?.PUSHER_EVENTS_CALL === 'true',
           TYPEBOT_START: process.env?.PUSHER_EVENTS_TYPEBOT_START === 'true',
@@ -811,7 +851,7 @@ export class ConfigService {
           LABELS_EDIT: process.env?.WEBHOOK_EVENTS_LABELS_EDIT === 'true',
           LABELS_ASSOCIATION: process.env?.WEBHOOK_EVENTS_LABELS_ASSOCIATION === 'true',
           GROUPS_UPSERT: process.env?.WEBHOOK_EVENTS_GROUPS_UPSERT === 'true',
-          GROUP_UPDATE: process.env?.WEBHOOK_EVENTS_GROUPS_UPDATE === 'true',
+          GROUPS_UPDATE: process.env?.WEBHOOK_EVENTS_GROUPS_UPDATE === 'true',
           GROUP_PARTICIPANTS_UPDATE: process.env?.WEBHOOK_EVENTS_GROUP_PARTICIPANTS_UPDATE === 'true',
           CALL: process.env?.WEBHOOK_EVENTS_CALL === 'true',
           TYPEBOT_START: process.env?.WEBHOOK_EVENTS_TYPEBOT_START === 'true',
@@ -840,10 +880,22 @@ export class ConfigService {
       },
       BAILEYS: {
         VERSION: process.env?.CONFIG_BAILEYS_VERSION,
+        VERSION_NEGATIVE_TTL_SECONDS:
+          Number.isSafeInteger(versionNegativeTtl) && versionNegativeTtl > 0 ? versionNegativeTtl : 0,
+        RECONNECT: {
+          MAX_ATTEMPTS: nonNegativeInteger(process.env.CONFIG_RECONNECT_MAX_ATTEMPTS, 0),
+          CIRCUIT_MAX_DROPS: nonNegativeInteger(process.env.CONFIG_RECONNECT_CIRCUIT_MAX_DROPS, 0),
+          CIRCUIT_WINDOW_MS: nonNegativeInteger(process.env.CONFIG_RECONNECT_CIRCUIT_WINDOW_MS, 1_800_000),
+          STABLE_MS: nonNegativeInteger(process.env.CONFIG_RECONNECT_STABLE_MS, 120_000),
+        },
       },
       QRCODE: {
         LIMIT: Number.parseInt(process.env.QRCODE_LIMIT) || 30,
         COLOR: process.env.QRCODE_COLOR || '#198754',
+      },
+      EVOLUTIONBOT: {
+        // On unless turned off: EvolutionBot ran unconditionally before this variable existed.
+        ENABLED: process.env?.EVOLUTIONBOT_ENABLED !== 'false',
       },
       TYPEBOT: {
         ENABLED: process.env?.TYPEBOT_ENABLED === 'true',
@@ -890,7 +942,7 @@ export class ConfigService {
         },
         LOCAL: {
           ENABLED: process.env?.CACHE_LOCAL_ENABLED === 'true',
-          TTL: Number.parseInt(process.env?.CACHE_REDIS_TTL) || 86400,
+          TTL: nonNegativeInteger(process.env?.CACHE_LOCAL_TTL, 86400),
         },
       },
       S3: {
@@ -930,6 +982,10 @@ export class ConfigService {
         PROTOCOL: process.env?.PROXY_PROTOCOL,
         USERNAME: process.env?.PROXY_USERNAME,
         PASSWORD: process.env?.PROXY_PASSWORD,
+        CONNECT_TIMEOUT_MS: proxyConnectTimeoutMs,
+      },
+      OUTBOUND: {
+        ALLOW_PRIVATE_NETWORK: process.env?.OUTBOUND_ALLOW_PRIVATE_NETWORK === 'true',
       },
       AUDIO_CONVERTER: {
         API_URL: process.env?.API_AUDIO_CONVERTER,

@@ -12,6 +12,8 @@ export class Options {
   linkPreview?: boolean;
   encoding?: boolean;
   mentionsEveryOne?: boolean;
+  /** @deprecated use `mentionsEveryOne` instead. Kept for backward compatibility; will be removed in a future release. */
+  everyOne?: boolean;
   mentioned?: string[];
   webhookUrl?: string;
   messageId?: string;
@@ -45,6 +47,8 @@ export class Metadata {
   quoted?: Quoted;
   linkPreview?: boolean;
   mentionsEveryOne?: boolean;
+  /** @deprecated use `mentionsEveryOne` instead. Kept for backward compatibility; will be removed in a future release. */
+  everyOne?: boolean;
   mentioned?: string[];
   encoding?: boolean;
   notConvertSticker?: boolean;
@@ -169,6 +173,19 @@ export class SendContactDto extends Metadata {
   contact: ContactMessage[];
 }
 
+export class SendPollVoteDto {
+  key: proto.IMessageKey;
+  options: string[];
+  jidMode?: 'auto' | 'lid' | 'pn';
+}
+
+export class SendEventResponseDto {
+  key: proto.IMessageKey;
+  response: 'going' | 'maybe' | 'not_going';
+  extraGuestCount?: number;
+  jidMode?: 'auto' | 'lid' | 'pn';
+}
+
 export class SendReactionDto {
   key: proto.IMessageKey;
   reaction: string;
@@ -185,4 +202,29 @@ export class CarouselCard {
 export class SendCarouselDto extends Metadata {
   body: string;
   cards: CarouselCard[];
+}
+
+export class SendProductDto extends Metadata {
+  /** WhatsApp internal product id (from /business/getCatalog `id`) */
+  productId: string;
+  /** Business owner JID — `<phone>@s.whatsapp.net` of the catalog owner */
+  businessOwnerJid: string;
+  /** Product image — URL or base64 */
+  productImage: string;
+  /** Merchant-side retailer id (e.g. `BD3`). Optional. */
+  retailerId?: string;
+  /** Product title shown to recipients as a fallback. */
+  title?: string;
+  /** Product description shown as a fallback. */
+  description?: string;
+  /** ISO 4217 currency code (e.g. `ILS`, `USD`). Defaults to `USD`. */
+  currencyCode?: string;
+  /** Price × 1000 (e.g. 5500 ILS → `5500000`). */
+  priceAmount1000?: number;
+  /** Product landing URL. Optional. */
+  url?: string;
+  /** How many images the product has in the catalog. Defaults to 1. */
+  productImageCount?: number;
+  /** Optional caption sent alongside the product card. */
+  caption?: string;
 }

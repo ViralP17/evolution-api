@@ -9,7 +9,8 @@
     "start": "tsx ./src/main.ts",
     "start:prod": "node --network-family-autoselection-attempt-timeout=1000 dist/main.js",
     "dev:server": "tsx watch ./src/main.ts",
-    "test": "tsx watch ./test/all.test.ts",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
     "lint": "eslint --fix src",
     "lint:check": "eslint src",
     "commit": "cz",
@@ -25,7 +26,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/EvolutionAPI/evolution-api.git"
+    "url": "git+https://github.com/evolution-foundation/evolution-api.git"
   },
   "keywords": [
     "chat",
@@ -49,9 +50,9 @@
   },
   "license": "Apache-2.0",
   "bugs": {
-    "url": "https://github.com/EvolutionAPI/evolution-api/issues"
+    "url": "https://github.com/evolution-foundation/evolution-api/issues"
   },
-  "homepage": "https://github.com/EvolutionAPI/evolution-api#readme",
+  "homepage": "https://github.com/evolution-foundation/evolution-api#readme",
   "lint-staged": {
     "src/**/*.{ts,js}": [
       "eslint --fix"
@@ -83,7 +84,7 @@
     "amqplib": "^2.0.1",
     "audio-decode": "^2.2.3",
     "axios": "^1.17.0",
-    "baileys": "7.0.0-rc13",
+    "baileys": "7.2.0",
     "class-validator": "^0.15.1",
     "compression": "^1.7.5",
     "cors": "^2.8.6",
@@ -162,6 +163,7 @@
     "tsconfig-paths": "^4.2.0",
     "tsx": "^4.22.4",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.60.1"
+    "typescript-eslint": "^8.60.1",
+    "vitest": "3.2.4"
   }
 }

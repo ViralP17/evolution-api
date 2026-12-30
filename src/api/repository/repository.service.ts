@@ -11,6 +11,15 @@ export class Query<T> {
   offset?: number;
 }
 
+// The Postgres driver adapter ignores the `schema` query parameter that `prisma migrate` honors, so it is passed explicitly.
+export function postgresSchemaFrom(connectionString: string): string | undefined {
+  try {
+    return new URL(connectionString).searchParams.get('schema') || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Prisma 7 exige driver adapter. Seleciona o adapter conforme DATABASE_PROVIDER.
 function createPrismaAdapter(connectionString: string) {
   const provider = process.env.DATABASE_PROVIDER ?? 'postgresql';
@@ -18,18 +27,12 @@ function createPrismaAdapter(connectionString: string) {
     return new PrismaMariaDb(connectionString);
   }
   // postgresql e psql_bouncer usam o adapter do Postgres.
-  // O driver adapter (pg) ignora o parâmetro `?schema=` da URI — recurso que só
-  // existia no conector nativo do Prisma. Extraímos o schema e:
+  // O driver adapter (pg) ignora o parâmetro `?schema=` da URI. Com schema:
   //   1. passamos via opção `schema` (qualifica as queries geradas pelo Prisma);
   //   2. definimos o `search_path` na conexão pg, para que as queries `$queryRaw`
   //      (que referenciam tabelas sem prefixo, ex.: `FROM "Message"`) também
   //      resolvam no schema correto.
-  let schema: string | undefined;
-  try {
-    schema = new URL(connectionString).searchParams.get('schema') ?? undefined;
-  } catch {
-    schema = undefined;
-  }
+  const schema = postgresSchemaFrom(connectionString);
   if (!schema) {
     return new PrismaPg(connectionString);
   }

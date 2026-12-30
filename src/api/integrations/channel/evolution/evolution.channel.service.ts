@@ -16,6 +16,7 @@ import { Events, wa } from '@api/types/wa.types';
 import { AudioConverter, Chatwoot, ConfigService, Openai, S3 } from '@config/env.config';
 import { BadRequestException, InternalServerErrorException } from '@exceptions';
 import { createJid } from '@utils/createJid';
+import { normalizeFileName } from '@utils/normalizeSendMessageOptions';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import axios from 'axios';
 import { isBase64, isURL } from 'class-validator';
@@ -179,7 +180,11 @@ export class EvolutionStartupService extends ChannelStartupService {
           }
         }
 
-        this.logger.log(messageRaw);
+        this.logger.verbose({
+          event: Events.MESSAGES_UPSERT,
+          messageType: messageRaw.messageType,
+          fromMe: messageRaw.key?.fromMe === true,
+        });
 
         sendTelemetry(`received.message.${messageRaw.messageType ?? 'unknown'}`);
 
@@ -210,7 +215,7 @@ export class EvolutionStartupService extends ChannelStartupService {
           data: messageRaw,
         });
 
-        await this.updateContact({
+        await this.upsertContact({
           remoteJid: messageRaw.key.remoteJid,
           pushName: messageRaw.pushName,
           profilePicUrl: received.profilePicUrl,
@@ -221,7 +226,7 @@ export class EvolutionStartupService extends ChannelStartupService {
     }
   }
 
-  private async updateContact(data: { remoteJid: string; pushName?: string; profilePicUrl?: string }) {
+  private async upsertContact(data: { remoteJid: string; pushName?: string; profilePicUrl?: string }) {
     const contactRaw: any = {
       remoteJid: data.remoteJid,
       pushName: data?.pushName,
@@ -513,7 +518,11 @@ export class EvolutionStartupService extends ChannelStartupService {
         }
       }
 
-      this.logger.log(messageRaw);
+      this.logger.verbose({
+        event: Events.SEND_MESSAGE,
+        messageType: messageRaw.messageType,
+        fromMe: messageRaw.key?.fromMe === true,
+      });
 
       this.sendDataWebhook(Events.SEND_MESSAGE, messageRaw);
 
@@ -607,7 +616,7 @@ export class EvolutionStartupService extends ChannelStartupService {
   }
 
   public async mediaMessage(data: SendMediaDto, file?: any, isIntegration = false) {
-    const mediaData: SendMediaDto = { ...data };
+    const mediaData: SendMediaDto = normalizeFileName({ ...data });
 
     if (file) mediaData.media = file.buffer.toString('base64');
 
@@ -781,6 +790,15 @@ export class EvolutionStartupService extends ChannelStartupService {
   public async pollMessage() {
     throw new BadRequestException('Method not available on Evolution Channel');
   }
+  public async pollVoteMessage() {
+    throw new BadRequestException('Método não disponível no Evolution Channel');
+  }
+  public async productMessage() {
+    throw new BadRequestException('Method not available on Evolution Channel');
+  }
+  public async eventResponseMessage() {
+    throw new BadRequestException('Método não disponível no Evolution Channel');
+  }
   public async statusMessage() {
     throw new BadRequestException('Method not available on Evolution Channel');
   }
@@ -818,6 +836,9 @@ export class EvolutionStartupService extends ChannelStartupService {
     throw new BadRequestException('Method not available on Evolution Channel');
   }
   public async fetchBusinessProfile() {
+    throw new BadRequestException('Method not available on Evolution Channel');
+  }
+  public async updateContact() {
     throw new BadRequestException('Method not available on Evolution Channel');
   }
   public async updateProfileName() {
@@ -887,6 +908,9 @@ export class EvolutionStartupService extends ChannelStartupService {
     throw new BadRequestException('Method not available on Evolution Channel');
   }
   public async fetchLabels() {
+    throw new BadRequestException('Method not available on Evolution Channel');
+  }
+  public async syncLabels() {
     throw new BadRequestException('Method not available on Evolution Channel');
   }
   public async handleLabel() {

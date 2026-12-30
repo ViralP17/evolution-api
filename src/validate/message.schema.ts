@@ -78,6 +78,7 @@ export const textMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -117,6 +118,7 @@ export const mediaMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -143,6 +145,7 @@ export const ptvMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -169,6 +172,7 @@ export const audioMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -219,6 +223,7 @@ export const stickerMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -248,6 +253,7 @@ export const locationMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -313,6 +319,40 @@ export const reactionMessageSchema: JSONSchema7 = {
   required: ['key', 'reaction'],
 };
 
+const messageKeySchema: JSONSchema7 = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    remoteJid: { type: 'string' },
+    fromMe: { type: 'boolean', enum: [true, false] },
+  },
+  required: ['id', 'remoteJid'],
+  ...isNotEmpty('id', 'remoteJid'),
+};
+
+export const pollVoteMessageSchema: JSONSchema7 = {
+  $id: v4(),
+  type: 'object',
+  properties: {
+    key: messageKeySchema,
+    options: { type: 'array', items: { type: 'string' }, maxItems: 12 },
+    jidMode: { type: 'string', enum: ['auto', 'lid', 'pn'] },
+  },
+  required: ['key', 'options'],
+};
+
+export const eventResponseMessageSchema: JSONSchema7 = {
+  $id: v4(),
+  type: 'object',
+  properties: {
+    key: messageKeySchema,
+    response: { type: 'string', enum: ['going', 'maybe', 'not_going'] },
+    extraGuestCount: { type: 'integer', minimum: 0, maximum: 50 },
+    jidMode: { type: 'string', enum: ['auto', 'lid', 'pn'] },
+  },
+  required: ['key', 'response'],
+};
+
 export const pollMessageSchema: JSONSchema7 = {
   $id: v4(),
   type: 'object',
@@ -335,6 +375,7 @@ export const pollMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -392,6 +433,7 @@ export const listMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -443,6 +485,7 @@ export const buttonsMessageSchema: JSONSchema7 = {
     },
     quoted: { ...quotedOptionsSchema },
     mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    everyOne: { type: 'boolean', enum: [true, false], description: 'Deprecated alias for "mentionsEveryOne".' },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -481,7 +524,7 @@ export const carouselMessageSchema: JSONSchema7 = {
             items: {
               type: 'object',
               properties: {
-                type: { type: 'string', enum: ['reply', 'copy', 'url', 'call'] },
+                type: { type: 'string', enum: ['reply', 'copy', 'url', 'call', 'pix'] },
                 displayText: { type: 'string' },
                 id: { type: 'string' },
                 url: { type: 'string' },
@@ -501,7 +544,7 @@ export const carouselMessageSchema: JSONSchema7 = {
       description: 'Enter a value in milliseconds',
     },
     quoted: { ...quotedOptionsSchema },
-    everyOne: { type: 'boolean', enum: [true, false] },
+    mentionsEveryOne: { type: 'boolean', enum: [true, false] },
     mentioned: {
       type: 'array',
       minItems: 1,
@@ -514,6 +557,44 @@ export const carouselMessageSchema: JSONSchema7 = {
     },
   },
   required: ['number', 'body', 'cards'],
+};
+
+export const productMessageSchema: JSONSchema7 = {
+  $id: v4(),
+  type: 'object',
+  properties: {
+    number: { ...numberDefinition },
+    productId: { type: 'string', minLength: 1 },
+    businessOwnerJid: {
+      type: 'string',
+      pattern: '^[0-9]+@s[.]whatsapp[.]net$',
+      description: '"businessOwnerJid" must look like "<phone>@s.whatsapp.net"',
+    },
+    productImage: { type: 'string', minLength: 1 },
+    retailerId: { type: 'string' },
+    title: { type: 'string' },
+    description: { type: 'string' },
+    currencyCode: { type: 'string', minLength: 3, maxLength: 3 },
+    priceAmount1000: { type: 'integer', minimum: 0 },
+    url: { type: 'string' },
+    productImageCount: { type: 'integer', minimum: 1 },
+    caption: { type: 'string' },
+    delay: { type: 'integer', description: 'Enter a value in milliseconds' },
+    quoted: { ...quotedOptionsSchema },
+    mentionsEveryOne: { type: 'boolean', enum: [true, false] },
+    mentioned: {
+      type: 'array',
+      minItems: 1,
+      uniqueItems: true,
+      items: {
+        type: 'string',
+        pattern: '^\\d+',
+        description: '"mentioned" must be an array of numeric strings',
+      },
+    },
+  },
+  required: ['number', 'productId', 'businessOwnerJid', 'productImage'],
+  ...isNotEmpty('number', 'productId', 'businessOwnerJid', 'productImage'),
 };
 
 export const decryptPollVoteSchema: JSONSchema7 = {
